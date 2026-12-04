@@ -1,0 +1,69 @@
+name: Credit default integration
+on: [push, pull_request]
+
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://practice7:practice7@127.0.0.1:5433/practice7
+      MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      API_URL: http://127.0.0.1:8000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies and start PostgreSQL
+        run: |
+          python -m pip install -r requirements.txt -r requirements-dashboard.txt nbconvert ipykernel
+          docker compose config --quiet
+          docker compose up -d --build --wait db mlflow
+          docker compose run --rm migrate
+      - name: Prepare, train, and verify repeated batch runs
+        run: |
+          jupyter nbconvert --to notebook --execute --output-dir /tmp             01_data_preparation.ipynb 02_model_and_evaluation.ipynb 03_batch_verification.ipynb
+      - name: Verify a later scheduled run
+        run: |
+          python -u batch_predict.py --schedule --interval-seconds 2 > /tmp/worker.log 2>&1 &
+          worker_pid=$!
+          trap 'kill "$worker_pid" 2>/dev/null || true; cat /tmp/worker.log' EXIT
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import time
+          import psycopg
+
+          for _ in range(100):
+              if "rows_scored=0" in Path("/tmp/worker.log").read_text():
+                  break
+              time.sleep(0.2)
+          else:
+              raise AssertionError("The initial scheduled batch did not complete")
+
+          with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as db:
+              db.execute("CREATE TEMP TABLE test_snapshot AS SELECT * FROM input_data LIMIT 1")
+              db.execute("UPDATE test_snapshot SET id = 999999")
+              db.execute("INSERT INTO input_data SELECT * FROM test_snapshot")
+              for _ in range(100):
+                  row = db.execute(
+                      "SELECT prediction, prediction_timestamp FROM predictions WHERE id = 999999"
+                  ).fetchone()
+                  if row is not None:
+                      assert 0 <= row[0] <= 1 and row[1] is not None
+                      assert db.execute(
+                          "SELECT count(*) FROM predictions WHERE id = 999999"
+                      ).fetchone() == (1,)
+                      break
+                  time.sleep(0.2)
+              else:
+                  raise AssertionError("The scheduler did not score the new row")
+          PY
+      - name: Verify Streamlit, FastAPI, PostgreSQL, and MLflow traces
+        run: |
+          docker compose up -d --build --wait api
+          python -m unittest discover -s tests -v
+          PRACTICE7_START_DOCKER=0 jupyter nbconvert --to notebook --execute --output-dir /tmp 04_online_prediction.ipynb
+      - name: Stop services
+        if: always()
+        run: docker compose down
